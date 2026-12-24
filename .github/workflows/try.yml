@@ -1,6 +1,6 @@
 # Runs the FastWarp runtimes the way the site does, in its own container image without the parts they do not use.
 name: Try
-on: { workflow_dispatch: {} }
+on: { push: { branches: [ci-fastwarp] } }
 permissions: { contents: read }
 jobs:
   check:
