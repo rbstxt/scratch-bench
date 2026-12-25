@@ -1,16 +1,59 @@
+# Compares runtimes on one machine, in turns.
 name: Try
 on: { push: { branches: [ci-pascal] } }
 permissions: { contents: read }
 jobs:
-  link:
+  bench:
+    strategy: { fail-fast: false, matrix: { machine: [1, 2, 3, 4] } }
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 60
+    env: { GH_TOKEN: "${{ github.token }}", CHROME_NO_SANDBOX: "1" }
     steps:
-      - run: sudo apt-get update -q >/dev/null && sudo apt-get install -yq fpc >/dev/null 2>&1
-      - run: |
-          git clone -q https://github.com/spriteone-dev/xyo-pascal p && cd p
-          make 2>&1 | grep -v Compiling | tail -40
-          for d in native nativefast; do echo "== $d"; ls -l build/$d; cat build/$d/flags; echo ==; cat build/$d/layout.ld | head -60; echo == ; head -30 build/$d/inputs.ld; echo ==; cat build/$d/ppas.sh; done
-          mkdir w; printf '#!/bin/sh\n/usr/bin/ld "$@" 2>>/tmp/ld.log\nr=$?\necho "$@ -> $r" >>/tmp/ld.log\nexit $r\n' > w/ld; chmod +x w/ld; export PATH="$PWD/w:$PATH"
-          for e in counter events squares; do build/xyo-pascal run examples/$e.json --backend native || true; done
-          cat /tmp/ld.log
+      - uses: actions/checkout@v4
+        with: { ref: add-fastwarp, submodules: true }
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with: { node-version: 26 }
+      - run: sudo apt-get update -q && sudo apt-get install -yq xvfb xauth librsvg2-dev libcairo2-dev libsndfile1-dev libsdl2-dev libsqlite3-dev libgl1 libasound2t64 fpc
+      - run: bun install --frozen-lockfile
+      - name: Build xyo-pascal
+        run: |
+          git init -q "$RUNNER_TEMP/p" && cd "$RUNNER_TEMP/p"
+          git fetch -q --depth 1 https://github.com/spriteone-dev/xyo-pascal ba72e62 || git fetch -q --depth 1 https://github.com/spriteone-dev/xyo-pascal main
+          git checkout -q FETCH_HEAD && git log -1 --oneline
+          fpc -iV; make 2>&1 | tail -5
+          # Ubuntu's static libm cannot be prelinked, so use the shared one.
+          for d in native nativefast; do ( cd build/$d && grep -n -- '-lm' inputs.ld; sed -i '/^-lm$/d; s/ *-lm\b//' inputs.ld && ld -r -o runtime.o -T inputs.ld && sed -i 's/^-lc$/-lc\n-lm/' layout.ld ); done
+          for e in counter events squares; do build/xyo-pascal run examples/$e.json --backend native | tail -2; done
+      - name: Performance, in turns
+        if: matrix.machine < 4
+        run: |
+          export CHROME="$(command -v google-chrome)"; mkdir -p res; lscpu | grep 'Model name' | tee res/cpu.txt
+          P="$RUNNER_TEMP/p/build/xyo-pascal"; LOG=$'\u200b\u200blog\u200b\u200b %s'
+          suite() { bun src/cli.ts --suite performance --runtime "$1" --runs 1 --no-variants --out "res/$2" || true; }
+          suite turbowarp r0
+          S=.cache/build/performance.sb3; ls -l $S
+          for b in fpc native; do time "$P" build "$S" -O3 --headless --backend $b --log-procedure "$LOG" -o "$RUNNER_TEMP/s-$b" || true; done
+          pas() { for b in "$@"; do timeout 200 "$RUNNER_TEMP/s-$b" > "res/pascal-$b-$r.txt" || echo "$b failed"; done; }
+          for r in 1 2 3; do
+            if [ $((r % 2)) = 1 ]; then suite fastwarp,fastwarp-native,xyo-cpp r$r; pas fpc native
+            else pas native fpc; suite xyo-cpp,fastwarp-native,fastwarp r$r; fi
+          done
+      - name: Parity and real projects
+        if: matrix.machine == 4
+        run: |
+          export CHROME="$(command -v google-chrome)"
+          P="$RUNNER_TEMP/p/build/xyo-pascal"; LOG=$'\u200b\u200blog\u200b\u200b %s'
+          mkdir -p res; bun src/cli.ts --suite parity,projects --runtime fastwarp --no-variants --out res/other || true
+          for f in .cache/build/parity.sb3 .cache/build/projects/*.sb3; do
+            [ -f "$f" ] || continue
+            n="$(basename "$f" .sb3)"; echo "== $n"
+            for b in fpc native; do
+              if timeout 300 "$P" build "$f" -O3 --headless --backend $b --log-procedure "$LOG" -o "$RUNNER_TEMP/x" > "res/x-$n-$b.build.txt" 2>&1; then
+                rc=0; timeout 150 "$RUNNER_TEMP/x" > "res/x-$n-$b.txt" 2> "res/x-$n-$b.err" < /dev/null || rc=$?; echo "$b exit $rc"; tail -3 "res/x-$n-$b.txt" | cut -c1-200
+              else echo "$b build failed"; tail -5 "res/x-$n-$b.build.txt" | cut -c1-300; fi
+            done
+          done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "results-${{ matrix.machine }}", path: res }
