@@ -4,9 +4,9 @@ on: { push: { branches: [ci-pascal] } }
 permissions: { contents: read }
 jobs:
   bench:
-    strategy: { fail-fast: false, matrix: { machine: [1, 2, 3, 4] } }
+    strategy: { fail-fast: false, matrix: { machine: [4, 5, 6, 7, 8, 9, 10] } }
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 20
     env: { GH_TOKEN: "${{ github.token }}", CHROME_NO_SANDBOX: "1" }
     steps:
       - uses: actions/checkout@v4
@@ -40,17 +40,20 @@ jobs:
             else pas native fpc; suite xyo-cpp,fastwarp-native,fastwarp r$r; fi
           done
       - name: Parity and real projects
-        if: matrix.machine == 4
+        if: matrix.machine >= 4
         run: |
           export CHROME="$(command -v google-chrome)"
           P="$RUNNER_TEMP/p/build/xyo-pascal"; LOG=$'\u200b\u200blog\u200b\u200b %s'
           mkdir -p res; bun src/cli.ts --suite parity,projects --runtime fastwarp --no-variants --out res/other || true
+          k=3
           for f in .cache/build/parity.sb3 .cache/build/projects/*.sb3; do
             [ -f "$f" ] || continue
-            n="$(basename "$f" .sb3)"; echo "== $n"
+            k=$((k + 1)); [ $k = ${{ matrix.machine }} ] || continue
+            n="$(basename "$f" .sb3)"; echo "== $n"; ls -l "$f"
             for b in fpc native; do
-              if timeout 300 "$P" build "$f" -O3 --headless --backend $b --log-procedure "$LOG" -o "$RUNNER_TEMP/x" > "res/x-$n-$b.build.txt" 2>&1; then
-                rc=0; timeout 150 "$RUNNER_TEMP/x" > "res/x-$n-$b.txt" 2> "res/x-$n-$b.err" < /dev/null || rc=$?; echo "$b exit $rc"; tail -3 "res/x-$n-$b.txt" | cut -c1-200
+              if ( ulimit -v 9000000; timeout -k 5 240 "$P" build "$f" -O3 --headless --backend $b --log-procedure "$LOG" -o "$RUNNER_TEMP/x" ) > "res/x-$n-$b.build.txt" 2>&1; then
+                rc=0; ( ulimit -v 9000000; timeout -k 5 100 "$RUNNER_TEMP/x" < /dev/null 2> "res/x-$n-$b.err" | head -c 20000000 > "res/x-$n-$b.txt"; exit ${PIPESTATUS[0]} ) || rc=$?
+                echo "$b exit $rc"; tail -3 "res/x-$n-$b.txt" | cut -c1-200; tail -2 "res/x-$n-$b.err" | cut -c1-200
               else echo "$b build failed"; tail -5 "res/x-$n-$b.build.txt" | cut -c1-300; fi
             done
           done
